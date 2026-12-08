@@ -1,9 +1,16 @@
-#include <QApplication>
 #include "mainwindow.h"
 
-int main(int argc, char *argv[]) {
+#include <QApplication>
+
+int main(int argc, char *argv[])
+{
     QApplication app(argc, argv);
-    MainWindow w;
-    w.show();
+
+    QApplication::setApplicationName("TORQ ANALYZER");
+    QApplication::setOrganizationName("TORQ ANALYZER");
+
+    MainWindow window;
+    window.show();
+
     return app.exec();
 }
