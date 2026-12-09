@@ -364,9 +364,9 @@ std::vector<std::string> validateMaterial(const Material& m) {
         );
     }
 
-    if (!isPositiveFinite(m.allowableShear)) {
+    if (!isFinite(m.allowableShear) || m.allowableShear < 0.0) {
         e.push_back(
-            "A tensão admissível deve ser positiva e finita."
+            "A tensão admissível deve ser não negativa e finita."
         );
     }
 
@@ -376,9 +376,9 @@ std::vector<std::string> validateMaterial(const Material& m) {
 std::vector<std::string> validateLoad(const Load& l) {
     std::vector<std::string> e;
 
-    if (!isFinite(l.torque) || l.torque == 0.0) {
+    if (!isFinite(l.torque)) {
         e.push_back(
-            "O torque deve ser finito e diferente de zero."
+            "O torque deve ser um número finito."
         );
     }
 

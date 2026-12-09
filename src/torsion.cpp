@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 #include "calculations.h"
 #include "numeric.h"
 #include "validation.h"
@@ -12,6 +13,7 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kProfileSamples = 101;
+constexpr double kPosEps = 1e-9;
 
 void finalize(AnalysisResult& r, const Material& m, const Load& l) {
     r.twistAngleRad = twistAngle(
@@ -123,6 +125,14 @@ void analyzeCircular(
 
         r.profileX.push_back({s, tau});
         r.profileY.push_back({s, tau});
+    }
+
+    const double rStart = hollow ? ri : 0.0;
+    for (int i = 0; i < kProfileSamples; ++i) {
+        const double rho =
+            rStart + (ro - rStart) * i / (kProfileSamples - 1);
+        const double tau = std::fabs(circularShear(T, J, rho));
+        r.radialProfile.push_back({rho, tau});
     }
 }
 
@@ -238,7 +248,6 @@ void analyzeRectSolid(
 }
 
 // Parede fina fechada (Bredt-Batho)
-// Também usada para retangular/quadrada vazada de parede fina.
 void analyzeThinWall(
     const Geometry& g,
     const std::vector<Point>& mid,
@@ -441,7 +450,6 @@ void analyzeThinWall(
     }
 }
 
-// Conta cantos reentrantes (giro > 10 graus) do ponto de vista do material.
 int countReentrantCorners(
     const std::vector<std::vector<Point>>& loops
 ) {
@@ -609,7 +617,6 @@ void analyzeNumeric(
         r.points.push_back(pr);
     }
 
-    // Perfis ao longo de retas pelo centroide
     double minx = std::numeric_limits<double>::infinity();
     double maxx = -minx;
     double miny = minx;
@@ -656,6 +663,105 @@ void analyzeNumeric(
 
         r.profileY.push_back({py.y, tauY});
     }
+}
+
+const ShaftSegment* findSegmentAt(
+    const std::vector<ShaftSegment>& segments,
+    double pos
+) {
+    for (const ShaftSegment& seg : segments) {
+        if (pos >= seg.startPos - kPosEps && pos <= seg.endPos + kPosEps) {
+            return &seg;
+        }
+    }
+    return nullptr;
+}
+
+std::vector<ShaftSegment> buildAutoSegments(
+    const std::vector<ShaftSegment>& baseSegments,
+    const std::vector<PointTorque>& torques,
+    const ShaftBuildOptions& opts,
+    std::vector<std::string>& errors
+) {
+    std::vector<ShaftSegment> source = baseSegments;
+
+    if (source.empty()) {
+        if (!(opts.totalLength > 0.0) || !std::isfinite(opts.totalLength)) {
+            errors.push_back(
+                "Informe trechos (segments) ou um comprimento total válido (totalLength > 0)."
+            );
+            return {};
+        }
+
+        ShaftSegment single;
+        single.startPos = 0.0;
+        single.endPos = opts.totalLength;
+        single.geometry = opts.defaultGeometry;
+        single.material = opts.defaultMaterial;
+        single.queryPoints = opts.defaultQueryPoints;
+        single.gridResolution = opts.defaultGridResolution;
+        source.push_back(std::move(single));
+    }
+
+    const double minPos = source.front().startPos;
+    const double maxPos = source.back().endPos;
+
+    for (const PointTorque& pt : torques) {
+        if (!std::isfinite(pt.position) || !std::isfinite(pt.torque)) {
+            errors.push_back("Há torque com posição ou valor não finito.");
+            return {};
+        }
+        if (pt.position < minPos - kPosEps || pt.position > maxPos + kPosEps) {
+            errors.push_back(
+                "Há um torque aplicado fora do comprimento do eixo."
+            );
+            return {};
+        }
+    }
+
+    if (!opts.splitAtTorques || torques.empty()) {
+        return source;
+    }
+
+    std::vector<double> cuts;
+    for (const ShaftSegment& seg : source) {
+        cuts.push_back(seg.startPos);
+        cuts.push_back(seg.endPos);
+    }
+    for (const PointTorque& pt : torques) {
+        cuts.push_back(pt.position);
+    }
+
+    std::sort(cuts.begin(), cuts.end());
+
+    std::vector<double> uniqueCuts;
+    for (double c : cuts) {
+        if (uniqueCuts.empty() || std::fabs(c - uniqueCuts.back()) > kPosEps) {
+            uniqueCuts.push_back(c);
+        }
+    }
+
+    std::vector<ShaftSegment> split;
+    for (std::size_t i = 0; i + 1 < uniqueCuts.size(); ++i) {
+        const double a = uniqueCuts[i];
+        const double b = uniqueCuts[i + 1];
+        if (b - a <= kPosEps) {
+            continue;
+        }
+
+        const double mid = 0.5 * (a + b);
+        const ShaftSegment* parent = findSegmentAt(source, mid);
+        if (!parent) {
+            continue;
+        }
+
+        ShaftSegment piece = *parent;
+        piece.startPos = a;
+        piece.endPos = b;
+        split.push_back(std::move(piece));
+    }
+
+    return split;
 }
 
 } // namespace
@@ -710,27 +816,23 @@ AnalysisResult TorsionEngine::analyze(
             g.wallThickness / std::min(g.width, g.height);
 
         if (ratio > 0.1) {
-            // Parede grossa: solução numérica com o retângulo externo e o furo retangular
             const double hw = g.width / 2.0;
             const double hh = g.height / 2.0;
             const double t = g.wallThickness;
 
             std::vector<Point> outer;
-
             outer.push_back({-hw, -hh});
             outer.push_back({hw, -hh});
             outer.push_back({hw, hh});
             outer.push_back({-hw, hh});
 
             std::vector<Point> inner;
-
             inner.push_back({-(hw - t), -(hh - t)});
             inner.push_back({hw - t, -(hh - t)});
             inner.push_back({hw - t, hh - t});
             inner.push_back({-(hw - t), hh - t});
 
             std::vector<std::vector<Point>> loops;
-
             loops.push_back(outer);
             loops.push_back(inner);
 
@@ -749,7 +851,6 @@ AnalysisResult TorsionEngine::analyze(
             const double hm = g.height - g.wallThickness;
 
             std::vector<Point> mid;
-
             mid.push_back({-bm / 2.0, -hm / 2.0});
             mid.push_back({bm / 2.0, -hm / 2.0});
             mid.push_back({bm / 2.0, hm / 2.0});
@@ -787,7 +888,6 @@ AnalysisResult TorsionEngine::analyze(
     case SectionType::CustomSolid:
     case SectionType::CustomHollow: {
         std::vector<std::vector<Point>> loops;
-
         loops.push_back(g.outer);
 
         if (g.type == SectionType::CustomHollow) {
@@ -819,6 +919,133 @@ AnalysisResult TorsionEngine::analyze(
     r.valid = true;
 
     return r;
+}
+
+ShaftAnalysisResult TorsionEngine::analyzeShaft(
+    const std::vector<ShaftSegment>& segments,
+    std::vector<PointTorque> torques,
+    const ShaftBuildOptions& options
+) {
+    ShaftAnalysisResult out;
+
+    std::vector<ShaftSegment> workSegments =
+        buildAutoSegments(segments, torques, options, out.errors);
+
+    if (!out.errors.empty()) {
+        return out;
+    }
+
+    if (workSegments.empty()) {
+        out.errors.push_back(
+            "O eixo precisa conter pelo menos um trecho válido."
+        );
+        return out;
+    }
+
+    std::sort(
+        torques.begin(),
+        torques.end(),
+        [](const PointTorque& a, const PointTorque& b) {
+            return a.position < b.position;
+        }
+    );
+
+    double totalExternalTorque = 0.0;
+    for (const PointTorque& pt : torques) {
+        totalExternalTorque += pt.torque;
+    }
+    if (std::fabs(totalExternalTorque) > 1e-6) {
+        out.warnings.push_back(
+            "A soma dos torques externos aplicados não é nula (desequilíbrio = " +
+            std::to_string(totalExternalTorque) +
+            " N·m): verifique se falta algum torque ou reação de engaste."
+        );
+    }
+
+    double maxTau = -1.0;
+
+    for (std::size_t i = 0; i < workSegments.size(); ++i) {
+        const ShaftSegment& seg = workSegments[i];
+        const double len = seg.endPos - seg.startPos;
+
+        if (!(len > 0.0)) {
+            out.errors.push_back(
+                "Trecho " + std::to_string(i + 1) +
+                " possui comprimento inválido (endPos deve ser maior que startPos)."
+            );
+            continue;
+        }
+
+        const double midPos = seg.startPos + 0.5 * len;
+        double internalTorque = 0.0;
+
+        for (const PointTorque& pt : torques) {
+            if (pt.position <= midPos + kPosEps) {
+                internalTorque += pt.torque;
+            }
+        }
+
+        Load segLoad;
+        segLoad.torque = internalTorque;
+        segLoad.length = len;
+
+        AnalysisResult res = TorsionEngine::analyze(
+            seg.geometry,
+            seg.material,
+            segLoad,
+            seg.queryPoints,
+            seg.gridResolution
+        );
+
+        if (!res.valid) {
+            out.errors.push_back(
+                "Falha na análise do trecho " + std::to_string(i + 1) + ":"
+            );
+            out.errors.insert(
+                out.errors.end(),
+                res.errors.begin(),
+                res.errors.end()
+            );
+            continue;
+        }
+
+        out.warnings.insert(
+            out.warnings.end(),
+            res.warnings.begin(),
+            res.warnings.end()
+        );
+
+        out.totalTwistAngleRad += res.twistAngleRad;
+
+        if (res.tauMax > maxTau) {
+            maxTau = res.tauMax;
+            out.maxShearStress = res.tauMax;
+            out.maxShearSegmentIndex = i;
+            out.maxShearLocation =
+                "Trecho " + std::to_string(i + 1) +
+                " (" + res.tauMaxLocation + ")";
+        }
+
+        SegmentResult segRes;
+        segRes.startPos = seg.startPos;
+        segRes.endPos = seg.endPos;
+        segRes.length = len;
+        segRes.internalTorque = internalTorque;
+        segRes.analysis = std::move(res);
+
+        out.segments.push_back(std::move(segRes));
+    }
+
+    if (!out.errors.empty()) {
+        return out;
+    }
+
+    out.totalTwistAngleDeg =
+        out.totalTwistAngleRad * 180.0 / kPi;
+
+    out.valid = true;
+
+    return out;
 }
 
 } // namespace torq

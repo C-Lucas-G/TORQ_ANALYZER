@@ -1,4 +1,3 @@
-
 #include "mainwindow.h"
 
 #include "geometry.h"
@@ -251,25 +250,21 @@ protected:
             return;
         }
 
-        
-const QRectF area = QRectF(24, 24, width() - 48, height() - 48);
+        const QRectF area = QRectF(24, 24, width() - 48, height() - 48);
 
-const double scale = std::min(
-    area.width() / bounds.width(),
-    area.height() / bounds.height()
-) * 0.82;
+        const double scale = std::min(
+            area.width() / bounds.width(),
+            area.height() / bounds.height()
+        ) * 0.82;
 
-// Centro geométrico dos limites da seção
-const QPointF boundsCenter = bounds.center();
+        const QPointF boundsCenter = bounds.center();
 
-// Transforma as coordenadas para centralizar a geometria
-auto mapPoint = [&](const torq::Point &pt) {
-    return QPointF(
-        width() / 2.0 + (pt.x - boundsCenter.x()) * scale,
-        height() / 2.0 - (pt.y - boundsCenter.y()) * scale
-    );
-};
-
+        auto mapPoint = [&](const torq::Point &pt) {
+            return QPointF(
+                width() / 2.0 + (pt.x - boundsCenter.x()) * scale,
+                height() / 2.0 - (pt.y - boundsCenter.y()) * scale
+            );
+        };
 
         p.save();
         p.translate(0, 0);
@@ -443,6 +438,7 @@ struct MainWindow::Impl {
 
     QDoubleSpinBox *torque = nullptr;
     QDoubleSpinBox *length = nullptr;
+    QPlainTextEdit *pointTorques = nullptr;
     QDoubleSpinBox *shearModulus = nullptr;
 
     QDoubleSpinBox *allowable = nullptr;
@@ -468,11 +464,13 @@ struct MainWindow::Impl {
     QPushButton *exportButton = nullptr;
 
     QTableWidget *pointsTable = nullptr;
+    QTableWidget *segmentsTable = nullptr;
+    QTableWidget *radialTable = nullptr;
     SectionPreview *preview = nullptr;
 
-    QFutureWatcher<torq::AnalysisResult> *watcher = nullptr;
+    QFutureWatcher<torq::ShaftAnalysisResult> *watcher = nullptr;
 
-    torq::AnalysisResult lastResult;
+    torq::ShaftAnalysisResult lastShaftResult;
     bool hasResult = false;
 
     QWidget *inputPanel = nullptr;
@@ -687,6 +685,82 @@ struct MainWindow::Impl {
         return result;
     }
 
+    std::vector<torq::PointTorque> buildPointTorques(
+        QString &error
+    ) const {
+        std::vector<torq::PointTorque> result;
+
+        const QString text =
+            pointTorques->toPlainText().trimmed();
+
+        if (text.isEmpty()) {
+            result.push_back({
+                0.0,
+                torque->value() * kKnMToNm
+            });
+            return result;
+        }
+
+        const QStringList lines = text.split('\n');
+
+        for (QString line : lines) {
+            line = line.trimmed();
+
+            if (line.isEmpty()) {
+                continue;
+            }
+
+            line.replace(',', '.');
+
+            const QStringList values = line.split(
+                QRegularExpression(QStringLiteral("[;\\s]+")),
+                Qt::SkipEmptyParts
+            );
+
+            if (values.size() != 2) {
+                error = QStringLiteral(
+                    "Cada torque deve estar no formato posicao_mm;torque_kNm (ex.: 0;0.185)."
+                );
+                return {};
+            }
+
+            bool okPos = false;
+            bool okT = false;
+
+            const double posMm =
+                QLocale::c().toDouble(values[0], &okPos);
+
+            const double tKnm =
+                QLocale::c().toDouble(values[1], &okT);
+
+            if (
+                !okPos ||
+                !okT ||
+                !std::isfinite(posMm) ||
+                !std::isfinite(tKnm)
+            ) {
+                error = QStringLiteral(
+                    "Há valores inválidos na lista de torques pontuais."
+                );
+                return {};
+            }
+
+            result.push_back({
+                posMm * kMmToM,
+                tKnm * kKnMToNm
+            });
+        }
+
+        if (result.empty()) {
+            result.push_back({
+                0.0,
+                torque->value() * kKnMToNm
+            });
+        }
+
+        return result;
+    }
+
     void invalidateResult() {
         hasResult = false;
         exportButton->setEnabled(false);
@@ -702,7 +776,6 @@ struct MainWindow::Impl {
         setRow(heightRow, type == 2 || type == 3);
 
         setRow(thicknessRow, type == 3 || type == 4);
-
         setRow(verticesRow, type >= 4);
         setRow(holesRow, type == 6);
 
@@ -776,17 +849,21 @@ struct MainWindow::Impl {
     }
 
     void displayResult(
-        const torq::AnalysisResult &r
+        const torq::ShaftAnalysisResult &sr
     ) {
-        lastResult = r;
-        hasResult = r.valid;
+        lastShaftResult = sr;
+        hasResult = sr.valid;
 
-        exportButton->setEnabled(r.valid);
+        exportButton->setEnabled(sr.valid);
 
-        if (!r.valid) {
-            showErrors(r.errors);
+        if (!sr.valid || sr.segments.empty()) {
+            showErrors(sr.errors);
             return;
         }
+
+        const std::size_t critIdx = sr.maxShearSegmentIndex;
+        const torq::SegmentResult &critSeg = sr.segments[critIdx];
+        const torq::AnalysisResult &r = critSeg.analysis;
 
         geometryLabel->setText(
             QString::fromStdString(r.sectionName)
@@ -796,21 +873,32 @@ struct MainWindow::Impl {
             QString::fromStdString(r.materialName)
         );
 
-        loadLabel->setText(
-            QStringLiteral("%1 kN·m | %2 mm")
-                .arg(
-                    number(torque->value(), 5),
-                    number(length->value(), 5)
-                )
-        );
+        if (sr.segments.size() == 1) {
+            loadLabel->setText(
+                QStringLiteral("%1 kN·m | %2 mm")
+                    .arg(
+                        number(critSeg.internalTorque / kKnMToNm, 5),
+                        number(length->value(), 5)
+                    )
+            );
+        } else {
+            loadLabel->setText(
+                QStringLiteral("%1 trechos | L total = %2 mm | T máx = %3 kN·m")
+                    .arg(
+                        QString::number(sr.segments.size()),
+                        number(length->value(), 5),
+                        number(std::fabs(critSeg.internalTorque) / kKnMToNm, 5)
+                    )
+            );
+        }
 
         tauMax->setText(
-            number(r.tauMax / kMpaToPa) +
+            number(sr.maxShearStress / kMpaToPa) +
             QStringLiteral(" MPa")
         );
 
         twist->setText(
-            number(r.twistAngleDeg) +
+            number(sr.totalTwistAngleDeg) +
             QStringLiteral(" °")
         );
 
@@ -843,7 +931,14 @@ struct MainWindow::Impl {
             safety->setStyleSheet({});
         }
 
+        QString methodHeader;
+        if (sr.segments.size() > 1) {
+            methodHeader = QStringLiteral("Crítico: %1\n")
+                .arg(QString::fromStdString(sr.maxShearLocation));
+        }
+
         method->setText(
+            methodHeader +
             QString::fromStdString(r.method) +
             QStringLiteral("\n") +
             QString::fromStdString(r.methodLimitations)
@@ -851,7 +946,7 @@ struct MainWindow::Impl {
 
         QString warningText;
 
-        for (const auto &w : r.warnings) {
+        for (const auto &w : sr.warnings) {
             warningText +=
                 QStringLiteral("• ") +
                 QString::fromStdString(w) +
@@ -864,6 +959,7 @@ struct MainWindow::Impl {
             : warningText.trimmed()
         );
 
+        // Tabela 1: Pontos consultados (no trecho crítico)
         pointsTable->setRowCount(
             static_cast<int>(r.points.size())
         );
@@ -914,6 +1010,64 @@ struct MainWindow::Impl {
             }
         }
 
+        // Tabela 2: Trechos do eixo (questão 5.7)
+        segmentsTable->setRowCount(
+            static_cast<int>(sr.segments.size())
+        );
+
+        for (
+            int i = 0;
+            i < static_cast<int>(sr.segments.size());
+            ++i
+        ) {
+            const auto &seg =
+                sr.segments[static_cast<size_t>(i)];
+
+            const QString values[] = {
+                QString::number(i + 1),
+                number(seg.startPos / kMmToM),
+                number(seg.endPos / kMmToM),
+                number(seg.internalTorque / kKnMToNm),
+                number(seg.analysis.tauMax / kMpaToPa),
+                number(seg.analysis.twistAngleDeg)
+            };
+
+            for (int col = 0; col < 6; ++col) {
+                segmentsTable->setItem(
+                    i,
+                    col,
+                    new QTableWidgetItem(values[col])
+                );
+            }
+        }
+
+        // Tabela 3: Distribuição radial (questão 5.8 - trecho crítico)
+        radialTable->setRowCount(
+            static_cast<int>(r.radialProfile.size())
+        );
+
+        for (
+            int i = 0;
+            i < static_cast<int>(r.radialProfile.size());
+            ++i
+        ) {
+            const auto &sample =
+                r.radialProfile[static_cast<size_t>(i)];
+
+            const QString values[] = {
+                number(sample.rho / kMmToM),
+                number(sample.tau / kMpaToPa)
+            };
+
+            for (int col = 0; col < 2; ++col) {
+                radialTable->setItem(
+                    i,
+                    col,
+                    new QTableWidgetItem(values[col])
+                );
+            }
+        }
+
         owner->statusBar()->showMessage(
             QStringLiteral("Análise concluída."),
             5000
@@ -948,6 +1102,17 @@ struct MainWindow::Impl {
             return;
         }
 
+        const auto torques = buildPointTorques(error);
+
+        if (!error.isEmpty()) {
+            QMessageBox::warning(
+                owner,
+                QStringLiteral("Torques inválidos"),
+                error
+            );
+            return;
+        }
+
         torq::Material material;
 
         material.name = "Material informado pelo usuário";
@@ -958,16 +1123,13 @@ struct MainWindow::Impl {
         material.allowableShear =
             allowable->value() * kMpaToPa;
 
-        torq::Load load;
-
-        load.torque =
-            torque->value() * kKnMToNm;
-
-        load.length =
-            length->value() * kMmToM;
-
-        const int grid =
-            static_cast<int>(resolution->value());
+        torq::ShaftBuildOptions options;
+        options.totalLength = length->value() * kMmToM;
+        options.defaultGeometry = geometry;
+        options.defaultMaterial = material;
+        options.defaultQueryPoints = points;
+        options.defaultGridResolution = static_cast<int>(resolution->value());
+        options.splitAtTorques = true;
 
         analyzeButton->setEnabled(false);
         inputPanel->setEnabled(false);
@@ -983,11 +1145,11 @@ struct MainWindow::Impl {
         );
 
         watcher =
-            new QFutureWatcher<torq::AnalysisResult>(owner);
+            new QFutureWatcher<torq::ShaftAnalysisResult>(owner);
 
         QObject::connect(
             watcher,
-            &QFutureWatcher<torq::AnalysisResult>::finished,
+            &QFutureWatcher<torq::ShaftAnalysisResult>::finished,
             owner,
             [this]() {
                 const auto result = watcher->result();
@@ -1008,13 +1170,11 @@ struct MainWindow::Impl {
 
         watcher->setFuture(
             QtConcurrent::run(
-                [geometry, material, load, points, grid]() {
-                    return torq::TorsionEngine::analyze(
-                        geometry,
-                        material,
-                        load,
-                        points,
-                        grid
+                [torques, options]() {
+                    return torq::TorsionEngine::analyzeShaft(
+                        {},
+                        torques,
+                        options
                     );
                 }
             )
@@ -1022,7 +1182,7 @@ struct MainWindow::Impl {
     }
 
     void exportReport() {
-        if (!hasResult) {
+        if (!hasResult || lastShaftResult.segments.empty()) {
             return;
         }
 
@@ -1055,6 +1215,10 @@ struct MainWindow::Impl {
             return;
         }
 
+        const auto &critSeg =
+            lastShaftResult.segments[lastShaftResult.maxShearSegmentIndex];
+        const auto &lastResult = critSeg.analysis;
+
         QTextStream out(&file);
 
         out.setEncoding(QStringConverter::Utf8);
@@ -1077,19 +1241,44 @@ struct MainWindow::Impl {
             << number(lastResult.torsionConstant, 12)
             << '\n';
 
-        out << "Tensão máxima (MPa);"
-            << number(lastResult.tauMax / kMpaToPa, 10)
+        out << "Tensão máxima absoluta (MPa);"
+            << number(lastShaftResult.maxShearStress / kMpaToPa, 10)
             << '\n';
 
-        out << "Ângulo de torção (graus);"
-            << number(lastResult.twistAngleDeg, 10)
+        out << "Ângulo de torção total (graus);"
+            << number(lastShaftResult.totalTwistAngleDeg, 10)
             << '\n';
 
         out << "Fator de segurança;"
             << number(lastResult.safetyFactor, 10)
             << '\n';
 
-        out << "\nPontos consultados\n";
+        out << "\nTrechos do eixo\n";
+        out << "Trecho;Início (mm);Fim (mm);Torque interno (kN.m);Tau máx (MPa);Ângulo (graus)\n";
+        for (std::size_t i = 0; i < lastShaftResult.segments.size(); ++i) {
+            const auto &seg = lastShaftResult.segments[i];
+            out
+                << (i + 1) << ';'
+                << number(seg.startPos / kMmToM) << ';'
+                << number(seg.endPos / kMmToM) << ';'
+                << number(seg.internalTorque / kKnMToNm) << ';'
+                << number(seg.analysis.tauMax / kMpaToPa) << ';'
+                << number(seg.analysis.twistAngleDeg)
+                << '\n';
+        }
+
+        if (!lastResult.radialProfile.empty()) {
+            out << "\nDistribuição radial (trecho crítico)\n";
+            out << "Raio rho (mm);Tau (MPa)\n";
+            for (const auto &s : lastResult.radialProfile) {
+                out
+                    << number(s.rho / kMmToM) << ';'
+                    << number(s.tau / kMpaToPa)
+                    << '\n';
+            }
+        }
+
+        out << "\nPontos consultados (trecho crítico)\n";
 
         out << "X (mm);Y (mm);Tensão (MPa);Tau Zx (MPa);Tau Zy (MPa)\n";
 
@@ -1356,7 +1545,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     d->allowable = makeSpin(
         100,
-        0.000001,
+        0.0,
         1000000,
         4,
         QStringLiteral(" MPa")
@@ -1397,6 +1586,18 @@ MainWindow::MainWindow(QWidget *parent)
         QStringLiteral(" mm")
     );
 
+    d->pointTorques = new QPlainTextEdit(loadBox);
+    d->pointTorques->setMaximumHeight(95);
+    d->pointTorques->setPlaceholderText(
+        QStringLiteral(
+            "Opcional (múltiplos torques): posicao_mm;torque_kNm\n"
+            "Ex.:\n"
+            "0;0.185\n"
+            "500;-0.260\n"
+            "1000;0.075"
+        )
+    );
+
     d->resolution = makeSpin(
         160,
         20,
@@ -1406,13 +1607,18 @@ MainWindow::MainWindow(QWidget *parent)
     );
 
     loadForm->addRow(
-        QStringLiteral("Torque aplicado T"),
+        QStringLiteral("Torque único T"),
         d->torque
     );
 
     loadForm->addRow(
-        QStringLiteral("Comprimento L"),
+        QStringLiteral("Comprimento total L"),
         d->length
+    );
+
+    loadForm->addRow(
+        QStringLiteral("Torques pontuais"),
+        d->pointTorques
     );
 
     loadForm->addRow(
@@ -1422,8 +1628,8 @@ MainWindow::MainWindow(QWidget *parent)
 
     auto *resolutionHint = new QLabel(
         QStringLiteral(
-            "A resolução é usada apenas nos métodos numéricos. "
-            "Valores maiores aumentam o custo computacional."
+            "Deixe 'Torques pontuais' vazio para usar o torque único acima. "
+            "Para vários torques, informe posicao_mm;torque_kNm (um por linha)."
         ),
         loadBox
     );
@@ -1699,6 +1905,66 @@ MainWindow::MainWindow(QWidget *parent)
         QStringLiteral("Tensões nos pontos")
     );
 
+    d->segmentsTable = new QTableWidget(
+        0,
+        6,
+        tabs
+    );
+
+    d->segmentsTable->setHorizontalHeaderLabels({
+        QStringLiteral("Trecho"),
+        QStringLiteral("Início (mm)"),
+        QStringLiteral("Fim (mm)"),
+        QStringLiteral("T interno (kN·m)"),
+        QStringLiteral("τ máx (MPa)"),
+        QStringLiteral("θ (°)")
+    });
+
+    d->segmentsTable->horizontalHeader()->setSectionResizeMode(
+        QHeaderView::Stretch
+    );
+
+    d->segmentsTable->verticalHeader()->setVisible(false);
+
+    d->segmentsTable->setEditTriggers(
+        QAbstractItemView::NoEditTriggers
+    );
+
+    d->segmentsTable->setAlternatingRowColors(true);
+
+    tabs->addTab(
+        d->segmentsTable,
+        QStringLiteral("Trechos do eixo")
+    );
+
+    d->radialTable = new QTableWidget(
+        0,
+        2,
+        tabs
+    );
+
+    d->radialTable->setHorizontalHeaderLabels({
+        QStringLiteral("Raio ρ (mm)"),
+        QStringLiteral("τ(ρ) (MPa)")
+    });
+
+    d->radialTable->horizontalHeader()->setSectionResizeMode(
+        QHeaderView::Stretch
+    );
+
+    d->radialTable->verticalHeader()->setVisible(false);
+
+    d->radialTable->setEditTriggers(
+        QAbstractItemView::NoEditTriggers
+    );
+
+    d->radialTable->setAlternatingRowColors(true);
+
+    tabs->addTab(
+        d->radialTable,
+        QStringLiteral("Distribuição radial")
+    );
+
     rightLayout->addWidget(resultsBox, 2);
     rightLayout->addWidget(tabs, 1);
 
@@ -1783,6 +2049,13 @@ MainWindow::MainWindow(QWidget *parent)
             invalidate
         );
     }
+
+    connect(
+        d->pointTorques,
+        &QPlainTextEdit::textChanged,
+        this,
+        invalidate
+    );
 
     connect(
         d->vertices,

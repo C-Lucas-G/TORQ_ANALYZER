@@ -1,0 +1,18 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    { "label": "Configurar Debug", "type": "shell",
+      "command": "cmake --preset debug", "problemMatcher": [] },
+    { "label": "Compilar Debug", "type": "shell",
+      "command": "cmake --build --preset debug",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$gcc"] },
+    { "label": "Testes", "type": "shell",
+      "command": "ctest --preset debug", "problemMatcher": [] },
+    { "label": "Configurar Release", "type": "shell",
+      "command": "cmake --preset release", "problemMatcher": [] },
+    { "label": "Compilar Release", "type": "shell",
+      "command": "cmake --build --preset release",
+      "problemMatcher": ["$gcc"] }
+  ]
+}

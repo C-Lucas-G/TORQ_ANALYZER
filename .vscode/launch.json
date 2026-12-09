@@ -1,0 +1,19 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Depurar TORQ_ANALYZER",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build/debug/TORQ_ANALYZER.exe",
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "C:/Qt/Tools/mingw1310_64/bin/gdb.exe",
+      "preLaunchTask": "Compilar Debug",
+      "environment": [
+        { "name": "PATH",
+          "value": "C:/Qt/6.8.1/mingw_64/bin;C:/Qt/Tools/mingw1310_64/bin;${env:PATH}" }
+      ]
+    }
+  ]
+}
